@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The umusic mark: a "u" drawn as five waveform bars. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path
+        android:pathData="M36,38 V70 M45,58 V70 M54,63 V70 M63,58 V70 M72,38 V70"
+        android:strokeColor="#FFB545"
+        android:strokeWidth="5"
+        android:strokeLineCap="round" />
+</vector>
