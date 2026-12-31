@@ -1,3 +1,4 @@
+import AVKit
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -324,7 +325,8 @@ struct SearchView: View {
             }
             .umusicList()
             .navigationTitle("Search")
-            .searchable(text: $text, prompt: "Songs or artists")
+            // Always shown: with automatic placement, iOS 27 leaves the search field out.
+            .searchable(text: $text, placement: .navigationBarDrawer(displayMode: .always), prompt: "Songs or artists")
             .task(id: "\(text)#\(attempt)") {
                 let query = text.trimmingCharacters(in: .whitespaces)
                 guard !query.isEmpty else { state = nil; return }
@@ -401,7 +403,7 @@ struct WatchSection: View {
                         if let problem = sync.problem {
                             Text(problem).font(.footnote).foregroundStyle(.red)
                         } else if !connected {
-                            Text("On the watch, open umusic, tap Connect iPhone, and enter this code. Both need the same Wi-Fi.")
+                            Text("On the watch, open umusic, tap Connect iPhone, and enter this code. Keep them close together, or on the same Wi-Fi.")
                                 .font(.footnote).foregroundStyle(.secondary)
                             Text("\(code.prefix(4)) \(code.suffix(4))")
                                 .font(.title.monospacedDigit().bold())
@@ -429,7 +431,23 @@ struct NowPlayingView: View {
         ScrollView {
             if let track = player.current {
                 VStack(spacing: 24) {
-                    disc(track)
+                    if !track.isLocal {
+                        Picker("Play as", selection: Binding(get: { player.showsVideo }, set: { player.setVideo($0) })) {
+                            Text("Song").tag(false)
+                            Text("Video").tag(true)
+                        }
+                        .pickerStyle(.segmented)
+                        .frame(maxWidth: 220)
+                        .padding(.top, 12)
+                    }
+                    if player.showsVideo, !track.isLocal {
+                        VideoView(player: player.player)
+                            .aspectRatio(16 / 9, contentMode: .fit)
+                            .overlay { if player.isLoading { ProgressView().controlSize(.large) } }
+                            .clipShape(.rect(cornerRadius: 16))
+                    } else {
+                        disc(track)
+                    }
                     VStack(spacing: 4) {
                         Text(track.title).font(.title2.bold()).multilineTextAlignment(.center)
                         Text(track.artist).foregroundStyle(.secondary)
@@ -513,6 +531,22 @@ struct NowPlayingView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
+}
+
+/// The system video player, for its full screen, AirPlay and picture in picture.
+struct VideoView: UIViewControllerRepresentable {
+    let player: AVPlayer
+
+    func makeUIViewController(context: Context) -> AVPlayerViewController {
+        let controller = AVPlayerViewController()
+        controller.player = player
+        // Player sets the lock screen details itself.
+        controller.updatesNowPlayingInfoCenter = false
+        controller.canStartPictureInPictureAutomaticallyFromInline = true
+        return controller
+    }
+
+    func updateUIViewController(_ controller: AVPlayerViewController, context: Context) {}
 }
 
 struct AboutView: View {

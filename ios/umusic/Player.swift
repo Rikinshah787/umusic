@@ -15,18 +15,20 @@ final class Player {
     /// Length of the current song in seconds, or 0 until it is known.
     private(set) var duration: Double = 0
     private(set) var errorMessage: String?
+    /// Whether songs play as videos. Stays on from song to song.
+    private(set) var showsVideo = false
     /// When the user last started playback, in milliseconds since 1970.
     private(set) var startedAt: Int64 = 0
 
     var current: Track? { queue.indices.contains(index) ? queue[index] : nil }
     var hasNext: Bool { index + 1 < queue.count }
 
-    @ObservationIgnored private let player = AVPlayer()
+    @ObservationIgnored let player = AVPlayer()
     @ObservationIgnored private var statusObservation: NSKeyValueObservation?
     @ObservationIgnored private var resumeAfterInterruption = false
     @ObservationIgnored private var loading: Task<Void, Never>?
-    /// The next song's address, looked up early because that can take ten seconds or more.
-    @ObservationIgnored private var upcoming: (id: String, since: Date, address: Task<URL, Error>)?
+    /// The next song, looked up early because that can take ten seconds or more.
+    @ObservationIgnored private var upcoming: (id: String, since: Date, media: Task<Media, Error>)?
 
     init() {
         // Long mixes come with a small video, which must not stop them when the screen locks.
@@ -98,9 +100,22 @@ final class Player {
         updateNowPlaying()
     }
 
+    /// Switches the current song between sound only and video, from the same place.
+    func setVideo(_ on: Bool) {
+        guard on != showsVideo else { return }
+        showsVideo = on
+        upcoming?.media.cancel()
+        upcoming = nil
+        guard let track = current, !track.isLocal else { return }
+        let wasPlaying = isPlaying
+        loadCurrent(from: position, of: duration)
+        if !wasPlaying { pause() }
+    }
+
     // MARK: Internals
 
-    private func loadCurrent(from start: Double = 0) {
+    /// `length` is how long the other version of the song is, when switching between sound and video.
+    private func loadCurrent(from start: Double = 0, of length: Double? = nil) {
         guard let track = current else { return }
         loading?.cancel()
         player.replaceCurrentItem(with: nil)
@@ -117,9 +132,11 @@ final class Player {
         loading = Task {
             defer { UIApplication.shared.endBackgroundTask(background) }
             do {
-                let url = try await address(of: track)
+                let media = try await media(of: track)
                 guard !Task.isCancelled else { return }
-                begin(track, at: url, from: start)
+                // A video with a long intro or story doesn't line up with the song, so it starts over.
+                let differs = abs((media.duration ?? 0) - (length ?? 0)) > 15
+                begin(track, media, from: length != nil && differs ? 0 : start)
             } catch {
                 guard !Task.isCancelled else { return }
                 playbackFailed(track, reason: error.localizedDescription)
@@ -127,27 +144,32 @@ final class Player {
         }
     }
 
-    private func address(of track: Track) async throws -> URL {
-        if let file = track.fileURL { return file }
+    private func media(of track: Track) async throws -> Media {
+        if let file = track.fileURL { return Media(asset: AVURLAsset(url: file), duration: nil) }
         // Addresses expire after a few hours, so an old one is looked up again.
         if let ready = upcoming, ready.id == track.id, ready.since.timeIntervalSinceNow > -3600,
-           let url = try? await ready.address.value {
-            return url
+           let media = try? await ready.media.value {
+            return media
         }
-        return try await Engine().audioURL(id: track.id)
+        return try await Self.lookUp(track, video: showsVideo)
+    }
+
+    private static func lookUp(_ track: Track, video: Bool) async throws -> Media {
+        video ? try await Engine().video(for: track) : try await Engine().audio(id: track.id)
     }
 
     private func prepareNext() {
         guard hasNext, !queue[index + 1].isLocal, upcoming?.id != queue[index + 1].id else { return }
-        let id = queue[index + 1].id
-        upcoming?.address.cancel()
-        upcoming = (id, .now, Task { try await Engine().audioURL(id: id) })
+        let track = queue[index + 1], video = showsVideo
+        upcoming?.media.cancel()
+        upcoming = (track.id, .now, Task { try await Self.lookUp(track, video: video) })
     }
 
-    private func begin(_ track: Track, at url: URL, from start: Double) {
-        let item = AVPlayerItem(url: url)
-        // AVPlayer can report YouTube audio as twice its real length. The address states the right one.
-        if let stated = Engine.statedDuration(of: url), stated > 0 {
+    private func begin(_ track: Track, _ media: Media, from start: Double) {
+        let item = AVPlayerItem(asset: media.asset)
+        position = start
+        // AVPlayer can report YouTube audio as twice its real length. YouTube states the right one.
+        if let stated = media.duration, stated > 0 {
             duration = stated
             item.forwardPlaybackEndTime = CMTime(seconds: stated, preferredTimescale: 600)
         }
@@ -176,8 +198,22 @@ final class Player {
         let interval = CMTime(seconds: 0.5, preferredTimescale: 600)
         _ = player.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] time in
             MainActor.assumeIsolated {
-                guard let self, self.isPlaying, time.seconds.isFinite else { return }
+                guard let self, !self.isLoading, self.player.currentItem != nil, time.seconds.isFinite else { return }
                 self.position = time.seconds
+            }
+        }
+        // The video has its own play and pause buttons, also in full screen and picture in picture.
+        NotificationCenter.default.addObserver(
+            forName: AVPlayer.rateDidChangeNotification, object: player, queue: .main
+        ) { [weak self] note in
+            let reason = note.userInfo?[AVPlayer.rateDidChangeReasonKey] as? AVPlayer.RateDidChangeReason
+            guard reason == .setRateCalled else { return }
+            MainActor.assumeIsolated {
+                guard let self, !self.isLoading, self.player.currentItem != nil else { return }
+                let playing = self.player.rate != 0
+                guard playing != self.isPlaying else { return }
+                self.isPlaying = playing
+                self.updateNowPlaying()
             }
         }
         NotificationCenter.default.addObserver(

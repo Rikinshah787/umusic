@@ -210,13 +210,25 @@ private fun PhoneScreen(player: PlayerModel) {
         badCode = code.length != 8
         if (!badCode) player.connectPhone(code)
     }
+    var bluetooth by remember { mutableStateOf(player.phone.canUseBluetooth) }
+    val askBluetooth = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+        bluetooth = player.phone.canUseBluetooth
+        // Without Bluetooth, Wi-Fi still works.
+        if (player.phone.code == null) enterCode()
+    }
+    val allowBluetooth = { askBluetooth.launch(PhoneSync.bluetoothPermissions) }
     val connected = player.phone.status == PhoneSync.Status.CONNECTED
     WatchList {
         item { ListHeader { Text("iPhone") } }
         if (player.phone.code != null) item { Note(player.phone.status.label) }
         if (!connected) {
-            item { Note("In umusic on the iPhone, open Yours and tap Connect a watch. Use the same Wi-Fi.") }
-            item { ListButton("Enter code", if (badCode) "The code has 8 digits" else null, enterCode) }
+            item { Note("In umusic on the iPhone, open Yours and tap Connect a watch. Keep them close together, or on the same Wi-Fi.") }
+            item { ListButton("Enter code", if (badCode) "The code has 8 digits" else null) {
+                if (bluetooth || player.phone.code != null) enterCode() else allowBluetooth()
+            } }
+        }
+        if (player.phone.code != null && !bluetooth) {
+            item { ListButton("Allow Bluetooth", "Works without Wi-Fi", allowBluetooth) }
         }
         if (player.phone.code != null) item { ListButton("Disconnect") { player.disconnectPhone() } }
     }

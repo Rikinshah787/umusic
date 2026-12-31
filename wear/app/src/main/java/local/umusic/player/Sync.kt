@@ -1,9 +1,20 @@
 package local.umusic.player
 
+import android.Manifest
+import android.annotation.SuppressLint
+import android.bluetooth.BluetoothDevice
+import android.bluetooth.BluetoothManager
+import android.bluetooth.BluetoothSocket
+import android.bluetooth.le.ScanCallback
+import android.bluetooth.le.ScanFilter
+import android.bluetooth.le.ScanResult
+import android.bluetooth.le.ScanSettings
 import android.content.Context
+import android.content.pm.PackageManager
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.os.Build
+import android.os.ParcelUuid
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -11,12 +22,15 @@ import androidx.core.content.edit
 import java.io.DataInputStream
 import java.io.EOFException
 import java.io.IOException
+import java.io.InputStream
+import java.io.OutputStream
 import java.net.Inet4Address
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.nio.ByteBuffer
 import java.security.GeneralSecurityException
 import java.security.SecureRandom
+import java.util.UUID
 import javax.crypto.Cipher
 import javax.crypto.SecretKeyFactory
 import javax.crypto.spec.GCMParameterSpec
@@ -24,6 +38,13 @@ import javax.crypto.spec.PBEKeySpec
 import javax.crypto.spec.SecretKeySpec
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.flow.firstOrNull
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.merge
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONException
@@ -108,8 +129,8 @@ class SyncCipher(code: String) {
     }
 }
 
-/** Finds umusic on the iPhone over the local Wi-Fi and swaps states with it. */
-class PhoneSync(context: Context) {
+/** Finds umusic on the iPhone, over Bluetooth or the local Wi-Fi, and swaps states with it. */
+class PhoneSync(private val context: Context) {
     enum class Status(val label: String) {
         OFF("Not connected"),
         LOOKING("Looking…"),
@@ -129,14 +150,22 @@ class PhoneSync(context: Context) {
     private var cipher: Pair<String, SyncCipher>? = null
     private var address: InetSocketAddress? = null
 
+    /** Stays open: once umusic is in the background on the iPhone, it can't be found over Bluetooth again. */
+    private var channel: BluetoothSocket? = null
+
+    val canUseBluetooth
+        get() = bluetoothPermissions.all { context.checkSelfPermission(it) == PackageManager.PERMISSION_GRANTED }
+
     fun connect(newCode: String) {
         prefs.edit { putString("code", newCode) }
+        closeChannel()
         code = newCode
         status = Status.LOOKING
     }
 
     fun disconnect() {
         prefs.edit { remove("code") }
+        closeChannel()
         code = null
         cipher = null
         status = Status.OFF
@@ -147,31 +176,84 @@ class PhoneSync(context: Context) {
         val code = code ?: return null
         val key = cipher?.takeIf { it.first == code }?.second
             ?: withContext(Dispatchers.Default) { SyncCipher(code) }.also { cipher = code to it }
-        val target = address ?: find().also { address = it }
-        val (result, theirs) = if (target == null) {
-            Status.NOT_FOUND to null
-        } else {
-            withContext(Dispatchers.IO) { swap(target, key, mine) }
-        }
-        // The iPhone's port changes when its app restarts, so look for it again after any failure.
-        if (result == Status.NOT_FOUND) address = null
+        val (result, theirs) = talk(key, mine)
         // The code may have been changed or removed in the meantime.
         if (this.code != code) return null
         status = result
         return theirs
     }
 
+    /** Uses the way that worked last time, or else whichever of Bluetooth and Wi-Fi finds the iPhone first. */
+    private suspend fun talk(key: SyncCipher, mine: SyncState): Pair<Status, SyncState?> {
+        channel?.let { open ->
+            val answer = overBluetooth(open, key, mine)
+            if (answer.first != Status.NOT_FOUND) return answer
+        }
+        address?.let { known ->
+            val answer = overWifi(known, key, mine)
+            if (answer.first != Status.NOT_FOUND) return answer
+            // The iPhone's port changes when its app restarts, so look for it again.
+            address = null
+        }
+        val found = merge(flow { emit(findNearby()) }, flow { emit(findOnWifi()) }).filterNotNull().firstOrNull()
+        if (found is Nearby) {
+            val answer = open(found)?.let { overBluetooth(it, key, mine) }
+            if (answer != null && answer.first != Status.NOT_FOUND) return answer
+        }
+        val target = found as? InetSocketAddress ?: findOnWifi() ?: return Status.NOT_FOUND to null
+        return overWifi(target, key, mine).also { if (it.first != Status.NOT_FOUND) address = target }
+    }
+
+    private suspend fun overWifi(target: InetSocketAddress, key: SyncCipher, mine: SyncState) =
+        withContext(Dispatchers.IO) {
+            swap(key, mine) {
+                Socket().apply {
+                    try {
+                        connect(target, 4_000)
+                        soTimeout = 6_000
+                    } catch (e: IOException) {
+                        close()
+                        throw e
+                    }
+                }.let { Link(it.getInputStream(), it.getOutputStream(), it::close) }
+            }
+        }
+
+    private suspend fun overBluetooth(socket: BluetoothSocket, key: SyncCipher, mine: SyncState) =
+        closingAfter(10_000, socket) {
+            swap(key, mine) { Link(socket.inputStream, socket.outputStream) {} }
+        }.also { if (it.first != Status.CONNECTED) closeChannel() }
+
+    private fun closeChannel() {
+        channel?.let { runCatching { it.close() } }
+        channel = null
+    }
+
+    /** Bluetooth sockets have no timeouts of their own. Closing one makes it give up. */
+    private suspend fun <T> closingAfter(millis: Long, socket: BluetoothSocket, work: () -> T): T = coroutineScope {
+        val timeout = launch {
+            delay(millis)
+            runCatching { socket.close() }
+        }
+        withContext(Dispatchers.IO) { work() }.also { timeout.cancel() }
+    }
+
+    private class Link(val input: InputStream, val output: OutputStream, val close: () -> Unit)
+
     /** One message each way: a 4-byte length, then the encrypted state. */
-    private fun swap(target: InetSocketAddress, key: SyncCipher, mine: SyncState): Pair<Status, SyncState?> = try {
-        Socket().use { socket ->
-            socket.connect(target, 4_000)
-            socket.soTimeout = 6_000
+    private fun swap(key: SyncCipher, mine: SyncState, connect: () -> Link): Pair<Status, SyncState?> = try {
+        val link = connect()
+        try {
             val box = key.seal(mine.toJson())
-            socket.getOutputStream().write(ByteBuffer.allocate(4 + box.size).putInt(box.size).put(box).array())
-            val input = DataInputStream(socket.getInputStream())
+            link.output.write(ByteBuffer.allocate(4 + box.size).putInt(box.size).put(box).array())
+            val input = DataInputStream(link.input)
             val size = input.readInt()
+            // Over Bluetooth, the iPhone answers a message it can't read with an empty one.
+            if (size == 0) throw EOFException()
             if (size !in 28..MAX_MESSAGE) throw IOException("Unexpected reply.")
             Status.CONNECTED to SyncState.fromJson(key.open(ByteArray(size).also(input::readFully)))
+        } finally {
+            link.close()
         }
     } catch (e: EOFException) {
         // The iPhone hangs up without a word when it can't read the message.
@@ -184,7 +266,53 @@ class PhoneSync(context: Context) {
         Status.NOT_FOUND to null
     }
 
-    private suspend fun find(): InetSocketAddress? {
+    private class Nearby(val device: BluetoothDevice, val number: Int)
+
+    /** The iPhone advertises its channel's number as its name: "u" and the number. */
+    @SuppressLint("MissingPermission") // Checked by canUseBluetooth.
+    private suspend fun findNearby(): Nearby? {
+        val adapter = context.getSystemService(BluetoothManager::class.java)?.adapter
+        if (!canUseBluetooth || adapter?.isEnabled != true) return null
+        val scanner = adapter.bluetoothLeScanner ?: return null
+        val found = CompletableDeferred<Nearby?>()
+        val callback = object : ScanCallback() {
+            override fun onScanResult(type: Int, result: ScanResult) {
+                val number = result.scanRecord?.deviceName?.removePrefix("u")?.toIntOrNull() ?: return
+                found.complete(Nearby(result.device, number))
+            }
+
+            override fun onScanFailed(error: Int) {
+                found.complete(null)
+            }
+        }
+        val filter = ScanFilter.Builder().setServiceUuid(ParcelUuid(BLUETOOTH_SERVICE)).build()
+        val settings = ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY).build()
+        // Throws if Bluetooth was turned off just now.
+        runCatching { scanner.startScan(listOf(filter), settings, callback) }.onFailure { return null }
+        try {
+            return withTimeoutOrNull(8_000) { found.await() }
+        } finally {
+            // Throws for the same reason.
+            runCatching { scanner.stopScan(callback) }
+        }
+    }
+
+    @SuppressLint("MissingPermission") // Only called with what findNearby found.
+    private suspend fun open(phone: Nearby): BluetoothSocket? = try {
+        // "Insecure" means without pairing. The messages are encrypted with the code.
+        val socket = phone.device.createInsecureL2capChannel(phone.number)
+        try {
+            closingAfter(10_000, socket) { socket.connect() }
+            socket.also { channel = it }
+        } catch (e: IOException) {
+            runCatching { socket.close() }
+            null
+        }
+    } catch (e: IOException) {
+        null
+    }
+
+    private suspend fun findOnWifi(): InetSocketAddress? {
         val found = CompletableDeferred<InetSocketAddress>()
         val discovery = object : NsdManager.DiscoveryListener {
             override fun onServiceFound(service: NsdServiceInfo) = resolve(service, found)
@@ -218,8 +346,18 @@ class PhoneSync(context: Context) {
         )
     }
 
-    private companion object {
-        const val SERVICE = "_umusic._tcp"
-        const val MAX_MESSAGE = 1_000_000
+    companion object {
+        private const val SERVICE = "_umusic._tcp"
+        private const val MAX_MESSAGE = 1_000_000
+
+        /** The iPhone's copy is in BluetoothLink.swift. */
+        private val BLUETOOTH_SERVICE = UUID.fromString("7E1B6C5A-3F0D-4C58-9B1E-2A6D75A1C0E4")
+
+        val bluetoothPermissions =
+            if (Build.VERSION.SDK_INT >= 31) {
+                arrayOf(Manifest.permission.BLUETOOTH_SCAN, Manifest.permission.BLUETOOTH_CONNECT)
+            } else {
+                arrayOf(Manifest.permission.ACCESS_FINE_LOCATION)
+            }
     }
 }

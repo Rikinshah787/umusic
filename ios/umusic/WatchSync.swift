@@ -57,20 +57,24 @@ struct SyncCipher: Sendable {
     }
 }
 
-/// Answers the watch app over the local Wi-Fi. The watch calls every few seconds while it is in use.
+/// Answers the watch app over the local Wi-Fi or Bluetooth. The watch calls every few seconds while it is in use.
 @MainActor
 @Observable
 final class WatchSync {
     /// The code to type on the watch, or nil while syncing is off.
     private(set) var code: String?
     private(set) var lastSeen: Date?
-    private(set) var problem: String?
+    /// Why the watch can't reach this iPhone, when neither Wi-Fi nor Bluetooth works.
+    var problem: String? { bluetoothReady ? nil : wifiProblem }
+    private var wifiProblem: String?
+    private var bluetoothReady = false
     private(set) var watchNow: NowPlaying?
 
     @ObservationIgnored private let library: Library
     @ObservationIgnored private let player: Player
     @ObservationIgnored private var cipher: SyncCipher?
     @ObservationIgnored private var listener: NWListener?
+    @ObservationIgnored private let bluetooth = BluetoothLink()
     @ObservationIgnored private var tookOver: Int64 = 0
     @ObservationIgnored private var handledTakeover = Date.now.milliseconds
     @ObservationIgnored private var blockedUntil = Date.distantPast
@@ -82,6 +86,12 @@ final class WatchSync {
         self.library = library
         self.player = player
         code = UserDefaults.standard.string(forKey: Self.codeKey)
+        bluetooth.readyChanged = { [weak self] in self?.bluetoothReady = $0 }
+        bluetooth.answer = { [weak self] box in
+            guard let self, let cipher, Date.now > blockedUntil else { return nil }
+            // An empty message tells the watch that its code is wrong.
+            return reply(to: box, with: cipher) ?? Data(count: 4)
+        }
     }
 
     /// The watch counts as connected if it called in the last 20 seconds.
@@ -103,6 +113,7 @@ final class WatchSync {
         watchNow = nil
         listener?.cancel()
         listener = nil
+        bluetooth.stop()
     }
 
     /// Safe to call often. iOS stops the listener in the background, so this runs each time the app opens.
@@ -115,6 +126,7 @@ final class WatchSync {
                 cipher = made
             }
             if listener == nil { listen() }
+            bluetooth.start()
         }
     }
 
@@ -140,9 +152,9 @@ final class WatchSync {
                 MainActor.assumeIsolated {
                     guard let self, let new, self.listener === new else { return }
                     switch state {
-                    case .ready: self.problem = nil
+                    case .ready: self.wifiProblem = nil
                     case .waiting(let error), .failed(let error):
-                        self.problem = "Can't be reached on this Wi-Fi: \(error.localizedDescription)"
+                        self.wifiProblem = "Can't be reached on this Wi-Fi: \(error.localizedDescription)"
                         new.cancel()
                     case .cancelled: self.listener = nil
                     default: break
@@ -155,7 +167,7 @@ final class WatchSync {
             listener = new
             new.start(queue: .main)
         } catch {
-            problem = "Can't be reached on this Wi-Fi: \(error.localizedDescription)"
+            wifiProblem = "Can't be reached on this Wi-Fi: \(error.localizedDescription)"
         }
     }
 
@@ -171,16 +183,21 @@ final class WatchSync {
             connection.receive(minimumIncompleteLength: length, maximumLength: length) { [weak self] box, _, _, _ in
                 MainActor.assumeIsolated {
                     guard let self, let box, box.count == length else { return connection.cancel() }
-                    guard let theirs = try? cipher.open(box) else {
-                        self.blockedUntil = .now + 1
-                        return connection.cancel()
-                    }
-                    self.apply(theirs)
-                    guard let reply = try? cipher.seal(self.state) else { return connection.cancel() }
+                    guard let reply = self.reply(to: box, with: cipher) else { return connection.cancel() }
                     connection.send(content: reply, completion: .contentProcessed { _ in connection.cancel() })
                 }
             }
         }
+    }
+
+    /// Takes in the watch's state and returns ours, or nil when the watch used a different code.
+    private func reply(to box: Data, with cipher: SyncCipher) -> Data? {
+        guard let theirs = try? cipher.open(box) else {
+            blockedUntil = .now + 1
+            return nil
+        }
+        apply(theirs)
+        return try? cipher.seal(state)
     }
 
     private var state: SyncState {

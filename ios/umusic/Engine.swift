@@ -1,4 +1,4 @@
-import Foundation
+@preconcurrency import AVFoundation
 import YouTubeKit
 
 /// One playable item: a YouTube video or a file the user added.
@@ -15,16 +15,24 @@ struct Track: Identifiable, Hashable, Sendable {
     var isLocal: Bool { fileURL != nil }
 }
 
+/// Something AVPlayer can play, with its real length in seconds when YouTube states it.
+struct Media: Sendable {
+    let asset: AVAsset
+    let duration: Double?
+}
+
 enum EngineError: LocalizedError {
     case badResponse(Int)
     case unreadable
     case noAudio
+    case noVideo
 
     var errorDescription: String? {
         switch self {
         case .badResponse(let code): "YouTube returned an error (\(code)). Try again in a moment."
         case .unreadable: "YouTube's answer couldn't be read. The app may need an update."
         case .noAudio: "There is no playable audio for this song."
+        case .noVideo: "There is no playable video for this song."
         }
     }
 }
@@ -36,6 +44,8 @@ struct Engine: Sendable {
 
     /// Limits a YouTube Music search to songs.
     private static let songsOnly = "Eg-KAQwIARAAGAAgACgAMABqChAEEAUQAxAKEAk%3D"
+    /// Limits it to videos.
+    private static let videosOnly = "Eg-KAQwIABABGAAgACgAMABqChAEEAUQAxAKEAk%3D"
 
     private static let session: URLSession = {
         let config = URLSessionConfiguration.ephemeral
@@ -48,21 +58,24 @@ struct Engine: Sendable {
     }
 
     func search(_ text: String) async throws -> [Track] {
+        var seen = Set<String>()
+        return try await results(for: text, params: Self.songsOnly)
+            .compactMap(Self.track)
+            .filter { seen.insert($0.id).inserted }
+    }
+
+    private func results(for text: String, params: String) async throws -> [[String: Any]] {
         var request = URLRequest(url: URL(string: "https://music.youtube.com/youtubei/v1/search?prettyPrint=false")!)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("https://music.youtube.com", forHTTPHeaderField: "Origin")
         let client = ["clientName": "WEB_REMIX", "clientVersion": "1.20261201.01.00", "hl": "en", "gl": "US"]
         request.httpBody = try JSONSerialization.data(withJSONObject: [
-            "context": ["client": client], "query": text, "params": Self.songsOnly,
+            "context": ["client": client], "query": text, "params": params,
         ])
         let json = try JSONSerialization.jsonObject(with: try await load(request))
         guard let root = json as? [String: Any], root["contents"] != nil else { throw EngineError.unreadable }
-
-        var seen = Set<String>()
         return Self.find("musicResponsiveListItemRenderer", in: root)
-            .compactMap(Self.track)
-            .filter { seen.insert($0.id).inserted }
     }
 
     /// Looks up favourites, returned in the order of `ids`. Videos that no longer exist are left out.
@@ -76,8 +89,8 @@ struct Engine: Sendable {
         return ids.compactMap { found[$0] }
     }
 
-    /// The direct address of a song's audio, in a format AVPlayer can play.
-    func audioURL(id: String) async throws -> URL {
+    /// A song's audio, in a format AVPlayer can play.
+    func audio(id: String) async throws -> Media {
         // Local only: the library can also use its author's server, which this app never contacts.
         let streams = try await YouTube(videoID: id, methods: [.local]).streams
         guard let best = streams.filterAudioOnly()
@@ -90,7 +103,78 @@ struct Engine: Sendable {
         let chosen = isLong ? withVideo ?? best : best
         // YouTube refuses requests that come too soon after the lookup.
         try await chosen.waitUntilAvailable()
-        return chosen.url
+        return Self.media(chosen.url)
+    }
+
+    /// The song's official music video, or its own video (often just the cover) when it has none.
+    func video(for track: Track) async throws -> Media {
+        let id = (try? await musicVideoID(for: track)) ?? track.id
+        let streams = try await YouTube(videoID: id, methods: [.local]).streams
+        // Only small videos come with sound. Sharper ones have to be joined with their audio.
+        let small = streams.filterVideoAndAudio().filter { $0.isNativelyPlayable }.highestResolutionStream()
+        let picture = streams.filterVideoOnly()
+            .filter {
+                guard case .avc1 = $0.videoCodec else { return false }
+                return $0.fileExtension == .mp4 && ($0.videoResolution ?? 0) <= 720
+            }
+            .highestResolutionStream()
+        let sound = streams.filterAudioOnly()
+            .filter { $0.fileExtension == .m4a && $0.isNativelyPlayable }
+            .highestAudioBitrateStream()
+        // Long videos take too long to join.
+        if let picture, let sound, let length = Self.statedDuration(of: picture.url), length <= 600,
+           let joined = try? await Self.join(picture: picture, sound: sound, length: length) {
+            return joined
+        }
+        try Task.checkCancellation()
+        guard let small else { throw EngineError.noVideo }
+        try await small.waitUntilAvailable()
+        return Self.media(small.url)
+    }
+
+    private static func media(_ url: URL) -> Media {
+        Media(asset: AVURLAsset(url: url), duration: statedDuration(of: url))
+    }
+
+    private static func join(picture: YouTubeKit.Stream, sound: YouTubeKit.Stream, length: Double) async throws -> Media {
+        try await picture.waitUntilAvailable()
+        try await sound.waitUntilAvailable()
+        async let pictures = AVURLAsset(url: picture.url).loadTracks(withMediaType: .video)
+        async let sounds = AVURLAsset(url: sound.url).loadTracks(withMediaType: .audio)
+        let whole = CMTimeRange(start: .zero, duration: CMTime(seconds: length, preferredTimescale: 600))
+        let joined = AVMutableComposition()
+        for (source, type) in [(try await pictures.first, AVMediaType.video), (try await sounds.first, .audio)] {
+            guard let source, let target = joined.addMutableTrack(
+                withMediaType: type, preferredTrackID: kCMPersistentTrackID_Invalid) else { throw EngineError.noVideo }
+            try target.insertTimeRange(whole, of: source, at: .zero)
+        }
+        return Media(asset: joined.copy() as! AVComposition, duration: length)
+    }
+
+    /// Songs on YouTube Music are separate from their videos, so the video is looked up by title and artist.
+    private func musicVideoID(for track: Track) async throws -> String? {
+        let title = Self.plain(track.title), artist = Self.plain(track.artist)
+        guard !title.isEmpty, !artist.isEmpty else { return nil }
+        let official = try await results(for: "\(track.title) \(track.artist)", params: Self.videosOnly)
+            .filter { item in
+                Self.find("watchEndpointMusicConfig", in: item)
+                    .contains { $0["musicVideoType"] as? String == "MUSIC_VIDEO_TYPE_OMV" }
+            }
+            .compactMap(Self.track)
+            .filter { video in
+                let theirs = Self.plain(video.artist)
+                return !theirs.isEmpty && (artist.contains(theirs) || theirs.contains(artist))
+            }
+        // Remixes and live versions have longer titles, so an exact one comes first.
+        return (official.first { Self.plain($0.title) == title }
+            ?? official.first { Self.plain($0.title).contains(title) })?.id
+    }
+
+    /// Lowercase, without accents, punctuation or anything in brackets, for comparing titles.
+    private static func plain(_ text: String) -> String {
+        text.replacing(/[(\[].*?[)\]]/, with: "")
+            .folding(options: [.caseInsensitive, .diacriticInsensitive], locale: nil)
+            .filter { $0.isLetter || $0.isNumber }
     }
 
     /// The length YouTube writes into an audio address, in seconds.
